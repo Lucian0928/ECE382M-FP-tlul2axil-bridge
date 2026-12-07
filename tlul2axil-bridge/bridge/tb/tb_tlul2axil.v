@@ -11,6 +11,7 @@
 //     exactly-one-response, AXI payload == captured TL request, AXI counts.
 //
 // Plusargs: +seed=<n>  +ntrans=<n>  +vcd
+// Compile with -DQUEUED to test the queued bridge (tlul2axil_q, v2).
 // ============================================================================
 `timescale 1ns/1ps
 module tb;
@@ -50,7 +51,11 @@ module tb;
   wire [AW-1:0]  araddr;  wire [2:0] arprot; wire arvalid, arready;
   wire [DW-1:0]  rdata;   wire [1:0] rresp; wire rvalid, rready;
 
+`ifdef QUEUED
+  tlul2axil_q #(.AW(AW), .DW(DW), .SZW(SZW), .SRCW(SRCW), .SINKW(1)) dut (
+`else
   tlul2axil #(.AW(AW), .DW(DW), .SZW(SZW), .SRCW(SRCW), .SINKW(1)) dut (
+`endif
     .clk(clk), .rst_n(rst_n),
     .a_valid(a_valid), .a_ready(a_ready), .a_opcode(a_opcode), .a_param(a_param),
     .a_size(a_size), .a_source(a_source), .a_address(a_address), .a_mask(a_mask),
@@ -92,10 +97,14 @@ module tb;
   integer        outstanding;
   reg [SRCW-1:0] next_src;
 
-  // currently forwarded request (bridge is single-outstanding)
-  reg [AW-1:0]   fwd_addr;
-  reg [DW-1:0]   fwd_data;
-  reg [DBW-1:0]  fwd_mask;
+  // forwarded (legal) requests, in order, to check the AXI payload.
+  // Writes and reads have separate queues; AW and W are checked independently.
+  localparam FQ = 4096;
+  reg [AW-1:0]   fw_addr [0:FQ-1];
+  reg [DW-1:0]   fw_data [0:FQ-1];
+  reg [DBW-1:0]  fw_mask [0:FQ-1];
+  reg [AW-1:0]   fr_addr [0:FQ-1];
+  integer        fw_wp, fw_awp, fw_wdp, fr_wp, fr_rp;
 
   // counters
   integer n_acc, n_resp, n_fwd_wr, n_fwd_rd;
@@ -113,6 +122,7 @@ module tb;
 
   initial begin
     n_err = 0; cycle = 0; outstanding = 0; next_src = 0;
+    fw_wp = 0; fw_awp = 0; fw_wdp = 0; fr_wp = 0; fr_rp = 0;
     n_acc = 0; n_resp = 0; n_fwd_wr = 0; n_fwd_rd = 0;
     n_aw = 0; n_w = 0; n_b = 0; n_ar = 0; n_r = 0;
     cov_lerr = 0; cov_slverr = 0; cov_decerr = 0;
@@ -201,9 +211,14 @@ module tb;
     outstanding = outstanding + 1;
     n_acc = n_acc + 1;
     if (!lerr_t) begin
-      fwd_addr = a_address; fwd_data = a_data; fwd_mask = a_mask;
-      if (a_opcode == 3'd4) n_fwd_rd = n_fwd_rd + 1;
-      else                  n_fwd_wr = n_fwd_wr + 1;
+      if (a_opcode == 3'd4) begin
+        n_fwd_rd = n_fwd_rd + 1;
+        fr_addr[fr_wp % FQ] = a_address; fr_wp = fr_wp + 1;
+      end else begin
+        n_fwd_wr = n_fwd_wr + 1;
+        fw_addr[fw_wp % FQ] = a_address; fw_data[fw_wp % FQ] = a_data;
+        fw_mask[fw_wp % FQ] = a_mask;    fw_wp = fw_wp + 1;
+      end
       if (!rerr_t && a_opcode != 3'd4)
         refmem[a_idx] = merge(refmem[a_idx], a_data, a_mask);
       opi = (a_opcode == 3'd4) ? 0 : (a_opcode == 3'd0) ? 1 : 2;
@@ -290,16 +305,19 @@ module tb;
       // AXI payload must match the captured TL request
       if (awvalid && awready) begin
         n_aw = n_aw + 1; aw_t = cycle;
-        if (awaddr !== fwd_addr || awprot !== 3'b000) begin
-          $display("ERROR @%0t: AWADDR %h exp %h", $time, awaddr, fwd_addr); n_err = n_err + 1;
+        if (awaddr !== fw_addr[fw_awp % FQ] || awprot !== 3'b000) begin
+          $display("ERROR @%0t: AWADDR %h exp %h", $time, awaddr, fw_addr[fw_awp % FQ]); n_err = n_err + 1;
         end
+        fw_awp = fw_awp + 1;
       end
       if (wvalid && wready) begin
         n_w = n_w + 1; w_t = cycle;
-        if (wstrb !== fwd_mask || ((wdata ^ fwd_data) & bytemask(wstrb)) != 0) begin
-          $display("ERROR @%0t: W data/strb %h/%b exp %h/%b", $time, wdata, wstrb, fwd_data, fwd_mask);
+        if (wstrb !== fw_mask[fw_wdp % FQ] || ((wdata ^ fw_data[fw_wdp % FQ]) & bytemask(wstrb)) != 0) begin
+          $display("ERROR @%0t: W data/strb %h/%b exp %h/%b", $time, wdata, wstrb,
+                   fw_data[fw_wdp % FQ], fw_mask[fw_wdp % FQ]);
           n_err = n_err + 1;
         end
+        fw_wdp = fw_wdp + 1;
       end
       if (bvalid && bready) begin
         n_b = n_b + 1;
@@ -309,9 +327,10 @@ module tb;
       end
       if (arvalid && arready) begin
         n_ar = n_ar + 1;
-        if (araddr !== fwd_addr || arprot !== 3'b000) begin
-          $display("ERROR @%0t: ARADDR %h exp %h", $time, araddr, fwd_addr); n_err = n_err + 1;
+        if (araddr !== fr_addr[fr_rp % FQ] || arprot !== 3'b000) begin
+          $display("ERROR @%0t: ARADDR %h exp %h", $time, araddr, fr_addr[fr_rp % FQ]); n_err = n_err + 1;
         end
+        fr_rp = fr_rp + 1;
       end
       if (rvalid && rready) n_r = n_r + 1;
 
@@ -390,8 +409,13 @@ module tb;
       end
       if (w >= 5000) begin
         $display("ERROR @%0t: timeout waiting for %0d outstanding responses", $time, outstanding);
+`ifndef QUEUED
         $display("       dut.state=%0d aw_done=%b w_done=%b ar_done=%b d_valid=%b d_ready=%b",
                  dut.state, dut.aw_done, dut.w_done, dut.ar_done, d_valid, d_ready);
+`else
+        $display("       dut rq_cnt=%0d if_cnt=%0d rs_cnt=%0d rd_out=%0d wr_out=%0d d_valid=%b d_ready=%b",
+                 dut.rq_cnt, dut.if_cnt, dut.rs_cnt, dut.n_rd_out, dut.n_wr_out, d_valid, d_ready);
+`endif
         $display("       slv have_aw=%b have_w=%b bvalid=%b have_ar=%b rvalid=%b wr_mode=%0d awvalid=%b wvalid=%b awready=%b wready=%b",
                  slv.have_aw, slv.have_w, bvalid, slv.have_ar, rvalid, slv.wr_mode, awvalid, wvalid, awready, wready);
         n_err = n_err + 1;
@@ -410,6 +434,7 @@ module tb;
       for (i = 0; i < NSRC; i = i + 1) exp_vld[i] = 1'b0;
       outstanding = 0;
       n_fwd_wr = 0; n_fwd_rd = 0; n_aw = 0; n_w = 0; n_b = 0; n_ar = 0; n_r = 0;
+      fw_wp = 0; fw_awp = 0; fw_wdp = 0; fr_wp = 0; fr_rp = 0;
       rst_n = 1'b1;
       cycles(2);
     end
@@ -462,6 +487,29 @@ module tb;
   reg [2:0] r_op, r_prm; reg [SZW-1:0] r_sz; reg [AW-1:0] r_addr;
   reg [DBW-1:0] r_mask; reg [DW-1:0] r_data;
   integer t, gap, base_aw, base_ar, c0, c1, c2, acc0;
+
+  // perf: 64 back-to-back requests (kind 0 = Get, 1 = PutFull, 2 = alternating)
+  // against a simple (pipe=0) or pipelined (pipe=1) slave with latency lat;
+  // prints cycles per transaction.
+  task perf;
+    input integer pp; input integer lat; input integer kind;
+    integer p, t0, r0;
+    reg [2:0] op;
+    begin
+      wait_idle;
+      set_slave(0, 100, lat, lat);
+      slv.pipe = pp;
+      t0 = cycle; r0 = n_resp;
+      for (p = 0; p < 64; p = p + 1) begin
+        op = (kind == 0) ? 3'd4 : (kind == 1) ? 3'd0 : ((p % 2) ? 3'd4 : 3'd0);
+        tl_req(op, 0, 2, 32'h100 + 4*(p % 16), 4'hF, 32'h5000_0000 + p, 0);
+      end
+      wait_idle;
+      $display("PERF %-9s lat=%0d %-9s : %0d txns in %0d cycles = %0d.%02d cycles/txn",
+               pp ? "pipelined" : "simple", lat, (kind == 0) ? "Get" : (kind == 1) ? "PutFull" : "Put/Get",
+               n_resp - r0, cycle - t0, (cycle - t0) / 64, ((cycle - t0) * 100 / 64) % 100);
+    end
+  endtask
 
   task check;
     input cond; input [8*48-1:0] msg;
@@ -532,11 +580,15 @@ module tb;
     tl_req(3'd4, 0, 2, 32'h40, 4'hF, 0, 0);
     acc0 = n_acc;
     fork
-      tl_req(3'd0, 0, 2, 32'h44, 4'hF, 32'hBEEF_0002, 0);   // must wait (a_ready=0)
+      tl_req(3'd0, 0, 2, 32'h44, 4'hF, 32'hBEEF_0002, 0);   // baseline: must wait (a_ready=0)
       begin
         cycles(15);
         check(d_valid === 1'b1, "T7 d_valid dropped while stalled");
+`ifndef QUEUED
         check(n_acc == acc0,    "T7 request accepted while D stalled");
+`else
+        check(n_acc == acc0 + 1, "T7 queued bridge should accept while D stalled");
+`endif
         dr_mode = 0;
       end
     join
@@ -580,6 +632,59 @@ module tb;
     tl_req(3'd4, 0, 2, 32'h60, 4'hF, 0, 0);
     wait_idle;
 
+    // ---------------- T12 all queues full while D is blocked ----------------
+    // 10 mixed requests (incl. errors) while d_ready = 0: the queued bridge
+    // fills its request / in-flight / response FIFOs and must stop accepting
+    // without losing or corrupting any response; the baseline holds a_ready=0.
+    set_slave(0, 100, 0, 0);
+    dr_mode = 2;
+    acc0 = n_acc;
+    fork
+      begin
+        for (t = 0; t < 10; t = t + 1)
+          case (t % 5)
+            0: tl_req(3'd0, 0, 2, 32'h70 + 4*t, 4'hF, 32'hC0DE_0000 + t, 0);
+            1: tl_req(3'd4, 0, 2, 32'h70 + 4*(t-1), 4'hF, 0, 0);
+            2: tl_req(3'd0, 0, 2, 32'h8000_0070, 4'hF, 32'h0, 0);   // SLVERR write
+            3: tl_req(3'd2, 0, 2, 32'h70, 4'hF, 0, 0);              // illegal
+            4: tl_req(3'd4, 0, 2, 32'hF000_0070, 4'hF, 0, 0);       // DECERR read
+          endcase
+      end
+      begin
+        cycles(60);
+        check(d_valid === 1'b1, "T12 d_valid dropped while blocked");
+        check(a_ready === 1'b0 || n_acc == acc0 + 10, "T12 a_ready should be 0 when full");
+        dr_mode = 0;
+      end
+    join
+    wait_idle;
+    // T12b/c: a read, then a local error, arriving while the response FIFO is full
+    for (j = 0; j < 2; j = j + 1) begin
+      dr_mode = 2;
+      fork
+        begin
+          tl_req(3'd4, 0, 2, 32'h70, 4'hF, 0, 0);
+          tl_req(3'd4, 0, 2, 32'h74, 4'hF, 0, 0);
+          if (j == 0) tl_req(3'd4, 0, 2, 32'h78, 4'hF, 0, 0);
+          else        tl_req(3'd3, 0, 2, 32'h78, 4'hF, 0, 0);    // illegal
+        end
+        begin cycles(30); dr_mode = 0; end
+      join
+      wait_idle;
+    end
+
+    // ---------------- T13 write right after a read to the same word ----------------
+    // Slow reads (rd_extra): a Put that overtook the earlier Get would make the
+    // Get return the new data (write-after-read hazard).
+    set_slave(0, 100, 0, 0);
+    slv.rd_extra = 6;
+    for (t = 0; t < 8; t = t + 1) begin
+      tl_req(3'd4, 0, 2, 32'h90 + 4*t, 4'hF, 0, 0);
+      tl_req(3'd0, 0, 2, 32'h90 + 4*t, 4'hF, 32'hD00D_0000 + t, 0);
+    end
+    wait_idle;
+    slv.rd_extra = 0;
+
     $display("--- directed tests done, errors so far: %0d", n_err);
 
     // ---------------- Random: stalls everywhere ----------------
@@ -602,6 +707,15 @@ module tb;
       tl_req(r_op, r_prm, r_sz, r_addr, r_mask, r_data, 0);
     end
     wait_idle;
+    cycles(5);
+
+    // ---------------- Performance: back-to-back, no stalls ----------------
+    dr_mode = 0;
+    perf(0, 0, 0); perf(0, 0, 1); perf(0, 0, 2);
+    perf(0, 4, 0); perf(0, 4, 1); perf(0, 4, 2);
+    perf(1, 0, 0); perf(1, 0, 1); perf(1, 0, 2);
+    perf(1, 4, 0); perf(1, 4, 1); perf(1, 4, 2);
+    slv.pipe = 0;
     cycles(5);
 
     // ---------------- final checks & report ----------------
