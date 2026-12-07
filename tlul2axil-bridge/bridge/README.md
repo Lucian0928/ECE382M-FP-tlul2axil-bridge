@@ -1,45 +1,54 @@
-# TL-UL → AXI4-Lite Bridge（ECE382M-7 Final Project, Group 13）
+# TL-UL → AXI4-Lite Bridge (ECE382M-7 Final Project, Group 13)
 
-## 檔案
-| 檔案 | 說明 |
+## Files
+| File | Description |
 |---|---|
-| `rtl/tlul2axil.v` | 可合成的 bridge RTL（Verilog-2005，baseline：一次處理一筆交易） |
-| `tb/axil_slave_model.v` | AXI4-Lite slave 行為模型（記憶體、隨機 ready/延遲、錯誤區段） |
-| `tb/tb_tlul2axil.v` | 自我檢查 testbench：directed T1–T11 + 隨機測試 + protocol monitors + coverage |
-| `Makefile` | `make sim` / `make regress` / `make wave` / `make nc` |
+| `rtl/tlul2axil.v` | Synthesizable bridge RTL, v1 (Verilog-2005, one transaction at a time) |
+| `rtl/tlul2axil_q.v` | Synthesizable bridge RTL, v2 (queued: request FIFO, up to 4 transactions in flight, response FIFO) |
+| `tb/axil_slave_model.v` | AXI4-Lite slave behavioral model (memory, random ready/latency, error regions, optional pipelined mode) |
+| `tb/tb_tlul2axil.v` | Self-checking testbench: directed T1–T13 + random test + protocol monitors + coverage + throughput (PERF) |
+| `Makefile` | `make sim` / `make regress` / `make wave` / `make nc`, and `make sim_q` / `make regress_q` / `make nc_q` for v2 |
 
-## 執行
+## Running
 ```bash
-make sim                      # Icarus, seed=1, 5000 筆隨機
+make sim                      # v1, Icarus, seed=1, 5000 random transactions
 make sim SEED=7 NTRANS=20000
-make regress                  # seed 1..10
-make wave                     # 產生 tb_tlul2axil.vcd
-make nc                       # 課程伺服器上的 NC-Verilog
+make regress                  # v1, seeds 1..10
+make wave                     # dump tb_tlul2axil.vcd
+make nc                       # NC-Verilog / Xcelium on the course server
+make sim_q                    # v2 (same testbench compiled with -DQUEUED)
+make regress_q                # v2, seeds 1..10
 ```
 
-## 設計重點
-- FSM：`IDLE → RD | WR → RESP → IDLE`；非法請求 `IDLE → RESP`（d_error=1，不送 AXI）。
-- `a_ready = (state==IDLE)`；`d_*` 和所有 AXI `*valid` 都由暫存器 / state 產生，ready 到 valid 沒有組合路徑（spec §4.1）。
-- 寫入：`aw_done`、`w_done` 分開追蹤，兩者都完成才拉高 `bready`；收到 B 才回 AccessAck（§5.5）。
-- `d_error = resp[1]`（SLVERR / DECERR）；出錯時 opcode 不變（Get → AccessAckData）。
-- 本地檢查：opcode ∉ {0,1,4}、a_param≠0、a_size>log2(DW/8)、位址未對齊、mask 超出 active lanes、Get/PutFull mask 不完整。
-- PutPartialData 的 mask 全 0 視為合法，會轉成 WSTRB=0 的 AXI 寫入（不改記憶體）。
-- `awprot/arprot = 0`，`d_param = 0`，`d_sink = 0`；`a_address` 原樣送到 AXI。
+## v1 design notes
+- FSM: `IDLE → RD | WR → RESP → IDLE`; an illegal request goes `IDLE → RESP` (d_error=1, nothing is sent to AXI).
+- `a_ready = (state==IDLE)`; `d_*` and every AXI `*valid` come from registers / the state, so there is no combinational path from ready to valid (spec §4.1).
+- Writes: `aw_done` and `w_done` are tracked separately, and `bready` is raised only after both are done; AccessAck is sent only after B returns (§5.5).
+- `d_error = resp[1]` (SLVERR / DECERR); the opcode does not change on an error (Get → AccessAckData).
+- Local checks: opcode ∉ {0,1,4}, a_param≠0, a_size>log2(DW/8), misaligned address, mask bits outside the active lanes, incomplete Get/PutFull mask.
+- A PutPartialData with an all-zero mask is legal and becomes an AXI write with WSTRB=0 (memory is unchanged).
+- `awprot/arprot = 0`, `d_param = 0`, `d_sink = 0`; `a_address` is passed to AXI unchanged.
 
-## Testbench 檢查項目
-- Scoreboard：參考記憶體 + 每個 source 的預期回應（opcode/size/source/error/讀回資料，只比 active lanes）。
-- 每筆請求剛好一個回應；結束時沒有遺漏；AXI AW/W/B/AR/R 次數 = 轉送的請求數。
-- AXI 五個通道中的 AW/W/AR：VALID 在 handshake 前不可放下、payload 不可改變；TL D 同樣。
-- AXI 位址 / 資料 / WSTRB 必須等於接收到的 TL 請求。
-- reset ≥ 100 cycles（§3.2.2），reset 期間輸出檢查；交易進行中 reset（T11）。
-- Host 隨機放棄未被接受的請求（TL 允許）、有上限的 d_ready stall（§4.3）。
-- Slave 隨機切換 AW 先 / W 先 / 同 cycle、隨機 ready 與 B/R 延遲、SLVERR/DECERR 區段（位址最高 nibble = 8 / F）。
+## v2 design notes (`tlul2axil_q.v`)
+- Same ports as v1. Parameters `QD` (request FIFO depth, default 4), `OD` (max in flight, default 4), `RSD` (response FIFO depth, default 2).
+- Requests of the same type are issued back-to-back; when switching between read and write, the bridge waits until the other type has no outstanding transactions (drain), so a later read can never overtake an earlier write.
+- AXI4-Lite has no IDs, so responses come back in issue order; an in-flight FIFO stores source/size/opcode for each one. Local errors are queued in the same FIFO, so responses stay in acceptance order.
 
-## 驗證結果（Icarus Verilog 13，本機）
-- seed 1–40，每個 seed 約 6000 筆交易：全部 PASS。
-- Mutation test（故意改壞 RTL，確認 TB 會抓到）：8/8 被抓到
-  - 忽略 BRESP 錯誤、B 回來前就回 ack、AW 重送、d_source 錯、拿掉 mask 檢查、錯誤時 Get 回 AccessAck、讀資料錯、d_valid 未等 d_ready 就放下。
+## Testbench checks
+- Scoreboard: reference memory + the expected response per source (opcode/size/source/error/read data, compared on active lanes only).
+- Exactly one response per request; nothing missing at the end; the AXI AW/W/B/AR/R counts equal the number of forwarded requests.
+- AXI AW/W/AR: VALID must not drop before the handshake and the payload must not change; the same for TL D.
+- AXI address / data / WSTRB must match the accepted TL request (checked in order).
+- Reset ≥ 100 cycles (§3.2.2), outputs checked during reset; reset in the middle of a transaction (T11).
+- The host randomly withdraws requests that were not accepted (TL allows this) and stalls d_ready for a bounded time (§4.3).
+- The slave randomly picks AW first / W first / same cycle, random ready and B/R latency, SLVERR/DECERR regions (top address nibble = 8 / F).
+- v2 only: T12 (all queues full while D is blocked), T13 (Get then Put to the same word with a slow read).
 
-## 尚未完成
-- 合成（DC/Genus + gscl45nm）、gate-level sim、Innovus APR、PrimeTime STA。
-- Stretch：讀寫各一筆同時進行 + D 通道 arbiter。
+## Verification results
+- v1 and v2: seeds 1–40 pass (Icarus Verilog); seeds 1–10 also pass on Xcelium.
+- v1 mutation tests (bugs injected on purpose to confirm the TB catches them): 8/8 caught
+  - BRESP error ignored, ack before B returns, AW sent twice, wrong d_source, mask check removed, Get answered with AccessAck on error, wrong read data, d_valid dropped before d_ready.
+- v2: two design variants without the drain rule and 8 injected bugs all fail (caught).
+
+## Still to do
+- Synthesis (DC/Genus + gscl45nm), gate-level sim, Innovus APR and PrimeTime STA for v2 (v1 is done).

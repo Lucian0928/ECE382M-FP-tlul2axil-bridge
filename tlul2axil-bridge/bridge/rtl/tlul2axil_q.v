@@ -2,27 +2,33 @@
 // tlul2axil_q.v : TL-UL slave -> AXI4-Lite master, QUEUED version (v2)
 // ECE382M-7 Final Project, Group 13
 //
-// 和 baseline tlul2axil.v 介面完全相同，差別在內部可以同時處理多筆交易：
+// Same ports as the baseline tlul2axil.v; the difference is that it can handle
+// several transactions at once:
 //
-//   A channel ──> [ request FIFO (QD) ] ──issue──> AR  或  AW + W
+//   A channel ──> [ request FIFO (QD) ] ──issue──> AR  or  AW + W
 //                                   │                      │
 //                                   └──> [ in-flight FIFO (OD) ] <── R / B
-//                                                    │ (依發出順序完成)
+//                                                    │ (complete in issue order)
 //                                                    v
 //   D channel <────────────── [ response FIFO (RSD) ]
 //
-//   * Host 不必等前一筆回應就能送下一筆（TileLink 允許，只要 a_source 不同）。
-//   * 同類型（讀-讀 / 寫-寫）的交易可以連續發到 AXI，不用等前一筆回來。
-//   * 讀和寫切換時，先等前一類全部完成（drain）再發，所以 AXI 上不會發生
-//     「後面的讀比前面的寫先到記憶體」這種 read-after-write 順序錯誤。
-//     AXI4-Lite 沒有 ID，同一通道的回應依序回來，所以 in-flight FIFO 的順序
-//     就是回應的順序。
-//   * 不合法請求一樣在本地回 d_error，不碰 AXI；它也排在 in-flight FIFO 裡，
-//     所以回應順序跟接受順序一致。
+//   * The host can send the next request without waiting for the previous
+//     response (TileLink allows this as long as a_source differs).
+//   * Transactions of the same type (read-read / write-write) are issued to AXI
+//     back-to-back without waiting for the previous one to return.
+//   * When switching between read and write, the bridge first waits for all
+//     transactions of the other type to finish (drain), so a later read can
+//     never reach memory before an earlier write (read-after-write hazard).
+//     AXI4-Lite has no IDs and each channel returns responses in order, so the
+//     in-flight FIFO order is the response order.
+//   * Illegal requests are still answered locally with d_error and never touch
+//     AXI; they are also queued in the in-flight FIFO, so responses come back in
+//     the same order the requests were accepted.
 //
-// 合規重點與 baseline 相同：
-//   * §4.1 所有 valid / ready 輸出都只由暫存器解碼，沒有 ready -> valid 組合路徑。
-//   * §5.5 寫入一定等 B 回來才回 AccessAck。
+// Compliance notes are the same as the baseline:
+//   * §4.1 every valid / ready output is decoded from registers only; there is
+//     no ready -> valid combinational path.
+//   * §5.5 a write is acknowledged only after B returns.
 // ============================================================================
 `timescale 1ns/1ps
 module tlul2axil_q #(

@@ -1,83 +1,84 @@
-# ECE382M-7 Final Project 實作計畫：TL-UL → AXI4-Lite Bridge（Group 13）
+# ECE382M-7 Final Project Implementation Plan: TL-UL → AXI4-Lite Bridge (Group 13)
 
-依據：`FP.pdf`（proposal）、TileLink Spec 1.7.1（SiFive）、OpenTitan TL-UL 文件（含 Protocol Checker 頁）、Chipyard TileLink/Diplomacy Reference（Node Types、Widgets）、課程 lab2（NC-Verilog → Innovus → PrimeTime，gscl45nm 45nm 標準元件庫）。
+Sources: `FP.pdf` (proposal), TileLink Spec 1.7.1 (SiFive), the OpenTitan TL-UL documentation (including the Protocol Checker page), the Chipyard TileLink/Diplomacy Reference (Node Types, Widgets), and course lab2 (NC-Verilog → Innovus → PrimeTime with the gscl45nm 45nm standard-cell library).
 
 ---
 
-## 1. 從規格讀出來、會直接影響 RTL 的規則
+## 1. Rules from the spec that directly affect the RTL
 
-### 1.1 TL-UL 訊號（spec 1.7.1 Table 3.5 / 3.8）
-| 通道 | 訊號 | 寬度 | Bridge 的處理 |
+### 1.1 TL-UL signals (spec 1.7.1 Table 3.5 / 3.8)
+| Channel | Signal | Width | What the bridge does |
 |---|---|---|---|
 | A (host→bridge) | a_valid / a_ready | 1 | handshake |
-| | a_opcode | 3 | Get=4, PutFullData=0, PutPartialData=1（其他都非法） |
-| | a_param | 3 | 必須為 0（可當錯誤檢查） |
-| | a_size | z（DW=32 時 2 bit） | log2(bytes)，TL-UL 不可大於匯流排寬度 → 只允許 0/1/2 |
-| | a_source | o | 存起來，原樣回到 d_source |
-| | a_address | 32 | 必須對齊 a_size |
+| | a_opcode | 3 | Get=4, PutFullData=0, PutPartialData=1 (all others are illegal) |
+| | a_param | 3 | must be 0 (can be checked as an error) |
+| | a_size | z (2 bits when DW=32) | log2(bytes); TL-UL may not exceed the bus width → only 0/1/2 allowed |
+| | a_source | o | stored and returned unchanged on d_source |
+| | a_address | 32 | must be aligned to a_size |
 | | a_mask | 4 | → AXI WSTRB |
-| | a_data | 32 | → AXI WDATA（Get 時忽略） |
+| | a_data | 32 | → AXI WDATA (ignored for Get) |
 | D (bridge→host) | d_valid / d_ready | 1 | handshake |
-| | d_opcode | 3 | Get → AccessAckData=1；Put → AccessAck=0 |
-| | d_param | 2 | 固定 0 |
-| | d_size | z | = 對應請求的 a_size |
-| | d_source | o | = 對應請求的 a_source |
-| | d_sink | i | 可任意，固定 0 |
-| | d_data | 32 | 讀：RDATA；寫：忽略（送 0） |
-| | d_error | 1 | AXI RRESP/BRESP 為 SLVERR(2'b10)/DECERR(2'b11) 時 =1 |
+| | d_opcode | 3 | Get → AccessAckData=1; Put → AccessAck=0 |
+| | d_param | 2 | fixed at 0 |
+| | d_size | z | = a_size of the matching request |
+| | d_source | o | = a_source of the matching request |
+| | d_sink | i | don't care, fixed at 0 |
+| | d_data | 32 | read: RDATA; write: ignored (send 0) |
+| | d_error | 1 | =1 when AXI RRESP/BRESP is SLVERR(2'b10)/DECERR(2'b11) |
 
-> 注意：1.7.1 版 D 通道確實叫 `d_error`（1.8 版之後才拆成 d_denied/d_corrupt），所以 proposal 寫 d_error 是對的。
-> OpenTitan 預設寬度：TL_AW=32, TL_DW=32, TL_DBW=4, TL_SZW=2, TL_AIW=8, TL_DIW=1。它另外有 a_user/d_user（integrity），我們的 bridge 不需要，可以不做。
+> Note: in version 1.7.1 the D channel really is called `d_error` (it was only split into d_denied/d_corrupt from 1.8 on), so the proposal is right to use d_error.
+> OpenTitan default widths: TL_AW=32, TL_DW=32, TL_DBW=4, TL_SZW=2, TL_AIW=8, TL_DIW=1. It also has a_user/d_user (integrity), which our bridge does not need.
 
-### 1.2 Mask / size / address（spec §4.6、§6.2）
-- 一定成立：`(a_address & ((1<<a_size)-1)) == 0`。
-- 非 active byte lane 的 mask 必須為 0。
-- Get、PutFullData：active lanes 的 mask 全為 1，必須連續且自然對齊。
-- PutPartialData：mask 只要落在 a_size 對齊範圍內即可，可不連續。
-- TL-UL 每個訊息都是單一 beat，沒有 burst。
-- 錯誤時 **不改 opcode**：Get 出錯仍回 AccessAckData（d_error=1），Put 出錯仍回 AccessAck（d_error=1）（OpenTitan checker 規則）。
+### 1.2 Mask / size / address (spec §4.6, §6.2)
+- Always true: `(a_address & ((1<<a_size)-1)) == 0`.
+- Mask bits of inactive byte lanes must be 0.
+- Get, PutFullData: the mask is all 1s on the active lanes, so it is contiguous and naturally aligned.
+- PutPartialData: the mask only has to fall inside the a_size-aligned range; it may be non-contiguous.
+- Every TL-UL message is a single beat; there are no bursts.
+- **The opcode does not change** on an error: a failed Get still returns AccessAckData (d_error=1) and a failed Put still returns AccessAck (d_error=1) (OpenTitan checker rule).
 
-### 1.3 Handshake 與 forward progress（spec §4.1、§4.2.2、§4.3）
-- valid 絕不能依賴 ready；**ready → valid／控制／資料訊號之間不可有組合路徑**。→ d_* 全部從暫存器輸出。
-- ready 可以依賴 valid（允許，但建議獨立）。
-- TL 的 sender 在 valid 且未被接受時，可以撤掉 valid 或換內容（TL 比 AXI 寬鬆）。**但 AXI 不行**：AXI 的 VALID 一旦拉高，在 handshake 前不可放下，payload 也不可變。所以 bridge 一定要先把 A 通道請求「抓進暫存器」再送到 AXI。
-- receiver 拉低 ready 只有 4 種合法理由。對 bridge 而言能用的是：
-  - 規則 2：D 回應被 host 卡住（d_ready=0）時，可以一直把 a_ready 拉低。
-  - 規則 4：轉送出去（AXI）的請求還沒收到回應時，可以把 a_ready 拉低。
-  → 「一次只處理一筆，忙碌時 a_ready=0」是合法的設計。
-- 回應最早可以在請求被接受的同一個 cycle 出現；我們的 D 是暫存器輸出，最早是下一個 cycle，沒有問題。
-- Host 端不可以為了延遲回應而拉低 d_ready（§4.3），所以測試平台的 host 只能做「有界」的隨機 d_ready stall。
+### 1.3 Handshake and forward progress (spec §4.1, §4.2.2, §4.3)
+- valid must never depend on ready; **there must be no combinational path from ready to valid / control / data signals**. → All d_* outputs come from registers.
+- ready may depend on valid (allowed, but independence is recommended).
+- A TL sender may drop valid or change the payload while it is not yet accepted (TL is looser than AXI). **AXI is not**: once an AXI VALID is high it must stay high until the handshake and the payload must not change. So the bridge must first capture the A-channel request in registers before sending it to AXI.
+- A receiver may hold ready low for only 4 legal reasons. The ones the bridge can use are:
+  - Rule 2: while the host blocks a D response (d_ready=0), a_ready may stay low.
+  - Rule 4: while a forwarded (AXI) request has not been answered, a_ready may stay low.
+  → "One transaction at a time, a_ready=0 while busy" is a legal design.
+- A response may appear as early as the cycle the request is accepted; our D output is registered, so the earliest is the next cycle, which is fine.
+- The host may not hold d_ready low to delay a response (§4.3), so the testbench host may only use *bounded* random d_ready stalls.
 
-### 1.4 Ordering / source ID（spec §5.4、§5.5；OpenTitan）
-- 每個 source ID 同時只能有一筆 in-flight 請求；回應可以亂序（靠 d_source 配對）。
-- Slave 必須在操作的效果真正完成後才回 ack → 寫入一定要等 AXI B 回來才回 AccessAck（proposal 已這樣寫，正確）。
-- AXI4-Lite 沒有 ID，所以 bridge 必須自己存 a_source / a_size / opcode。
+### 1.4 Ordering / source ID (spec §5.4, §5.5; OpenTitan)
+- Each source ID may have only one request in flight at a time; responses may come back out of order (matched by d_source).
+- A slave must acknowledge only after the operation has really taken effect → a write must wait for AXI B before AccessAck (the proposal already says this, correctly).
+- AXI4-Lite has no IDs, so the bridge must store a_source / a_size / opcode itself.
 
-### 1.5 Reset（spec §3.2.2）
-- reset 期間 valid 要拉低；**spec 要求 reset 至少維持 100 cycles**。測試平台 reset ≥ 100 cycles。
-- Bridge 在 reset 時把 d_valid、awvalid、wvalid、arvalid 清 0。
+### 1.5 Reset (spec §3.2.2)
+- valid must be low during reset; **the spec requires reset to last at least 100 cycles**. The testbench holds reset for ≥ 100 cycles.
+- On reset the bridge clears d_valid, awvalid, wvalid and arvalid.
 
-### 1.6 Chipyard 頁面給的參考
-- Rocket-chip 的做法是 `TLToAXI4` 後面接 `AXI4UserYanker`、`AXI4Deinterleaver`、`AXI4Fragmenter`（給 AXI-Lite 用）。我們的 TL-UL 只有單 beat，AXI-Lite 也沒有 burst/ID，所以這些 widget 的功能都可以省略。它們只是「概念參考」，我們手寫 Verilog，不用 Chisel。
-- `AXI4RAM` 只支援 AXI4-Lite、full-width 存取 → 我們自己的 AXI slave model 要支援 WSTRB 部分寫入。
+### 1.6 Notes from the Chipyard pages
+- Rocket-chip does this with `TLToAXI4` followed by `AXI4UserYanker`, `AXI4Deinterleaver` and `AXI4Fragmenter` (for AXI-Lite). Our TL-UL is single-beat and AXI-Lite has no bursts or IDs, so none of these widgets' functions are needed. They are only a conceptual reference; we write Verilog by hand, not Chisel.
+- `AXI4RAM` only supports AXI4-Lite full-width accesses → our own AXI slave model must support partial writes with WSTRB.
 
 ---
 
-## 2. 架構建議
+## 2. Proposed architecture
 
-### 2.1 版本規劃
-- **Baseline（一定要做完）**：一次只處理 1 筆交易（single outstanding）。面積小、容易驗證、完全合規。讀寫路徑用兩個獨立的 controller（符合 proposal 的描述），但由同一個請求暫存器驅動。
-- **Stretch（時間夠再做）**：讀、寫各允許 1 筆同時 in-flight（各自存 source/size），D 通道加固定優先或 round-robin arbiter。前提是 host 對兩筆請求用不同的 source（TL 本來就這樣要求）。做這版時要額外驗證兩筆回應同時到達的情況。
+### 2.1 Versions
+- **Baseline (must finish)**: one transaction at a time (single outstanding). Small area, easy to verify, fully compliant. Separate read and write controllers (as in the proposal), driven by the same request register.
+- **Stretch (if time allows)**: allow one read and one write in flight at the same time (each with its own source/size), with a fixed-priority or round-robin arbiter on the D channel. This relies on the host using different sources for the two requests (TL requires this anyway). This version needs extra tests for two responses arriving at once.
+  - *What was actually built:* v2 (`tlul2axil_q.v`) is a queued bridge instead: a request FIFO, up to 4 same-type transactions in flight, and a drain on each read/write switch. See the README.
 
-### 2.2 方塊圖（Baseline）
+### 2.2 Block diagram (baseline)
 ```
  TL-UL host                               AXI4-Lite slave
  ──A──► [Request capture + decode/check] ─┬─► Write ctrl ─► AW, W ; ◄─ B
                                           └─► Read ctrl  ─► AR    ; ◄─ R
- ◄─D─── [Response register (d_*)] ◄──────── B/R 結果 or 本地錯誤
+ ◄─D─── [Response register (d_*)] ◄──────── B/R result or local error
 ```
 
-### 2.3 頂層介面（建議參數：AW=32, DW=32, SZW=2, SRCW=8）
+### 2.3 Top-level interface (suggested parameters: AW=32, DW=32, SZW=2, SRCW=8)
 ```verilog
 module tlul2axil #(parameter AW=32, DW=32, SZW=2, SRCW=8, SINKW=1) (
   input  clk, rst_n,
@@ -100,20 +101,20 @@ module tlul2axil #(parameter AW=32, DW=32, SZW=2, SRCW=8, SINKW=1) (
 );
 ```
 
-### 2.4 狀態機（Baseline）
-| 狀態 | 動作 | 離開條件 |
+### 2.4 State machine (baseline)
+| State | Action | Exit condition |
 |---|---|---|
-| IDLE | a_ready=1；a_valid&&a_ready 時把 opcode/size/source/address/mask/data 存入暫存器 | 請求非法 → RESP（d_error=1，不送 AXI）；Get → RD；Put → WR |
-| RD | arvalid=1 直到 arready；之後 rready=1 | rvalid&&rready：存 rdata、err=rresp[1] → RESP |
-| WR | awvalid=!aw_done、wvalid=!w_done（兩者**獨立**完成，順序不限，也可同一 cycle）；aw_done&&w_done 後 bready=1 | bvalid&&bready：err=bresp[1] → RESP |
-| RESP | d_valid=1，d_* 保持不變 | d_ready → IDLE |
+| IDLE | a_ready=1; on a_valid&&a_ready, store opcode/size/source/address/mask/data in registers | illegal request → RESP (d_error=1, nothing sent to AXI); Get → RD; Put → WR |
+| RD | arvalid=1 until arready; then rready=1 | rvalid&&rready: store rdata, err=rresp[1] → RESP |
+| WR | awvalid=!aw_done, wvalid=!w_done (the two complete **independently**, in any order or in the same cycle); bready=1 after aw_done&&w_done | bvalid&&bready: err=bresp[1] → RESP |
+| RESP | d_valid=1, d_* held constant | d_ready → IDLE |
 
-小技巧：
-- a_ready 只在 IDLE 為 1（暫存器輸出，不依賴 a_valid），完全沒有組合路徑問題。
-- 吞吐量最佳化（選做）：RESP 狀態在 d_ready=1 的同一 cycle 允許接受新請求（a_ready = idle | (d_valid & d_ready)）。這會產生 d_ready→a_ready 的組合路徑，spec 允許（ready 可依賴其他訊號），但要確認不會跟 host 形成組合迴圈。Baseline 先不要做。
-- 也可以把 RD/WR 的 xREADY 一直拉高（rready=1、bready=1），只要 RESP 暫存器空著就能收。
+Tips:
+- a_ready is 1 only in IDLE (a registered output that does not depend on a_valid), so there are no combinational path issues at all.
+- Throughput optimization (optional): accept a new request in the same cycle that RESP sees d_ready=1 (a_ready = idle | (d_valid & d_ready)). This creates a d_ready→a_ready combinational path, which the spec allows (ready may depend on other signals), but make sure it cannot form a combinational loop with the host. Leave it out of the baseline.
+- RD/WR could also keep xREADY high (rready=1, bready=1), since the RESP register is free to take the result.
 
-### 2.5 寫入路徑核心（AW/W 獨立追蹤）
+### 2.5 Write path core (AW/W tracked separately)
 ```verilog
 reg aw_done, w_done;
 assign m_awvalid = (state==WR) && !aw_done;
@@ -127,92 +128,92 @@ always @(posedge clk or negedge rst_n)
     if (m_wvalid  && m_wready)  w_done  <= 1'b1;
   end
 ```
-（AXI 規定 slave 在 AW 和 W 都完成前不能送 B；bready 等兩者都完成再拉高是保險做法。）
+(AXI says the slave may not send B before both AW and W are done; raising bready only after both is the safe choice.)
 
-### 2.6 欄位對應
-| AXI | 來源 |
+### 2.6 Field mapping
+| AXI | Source |
 |---|---|
-| awaddr / araddr | 存下的 a_address（可直接送；若 slave 需要 word 對齊，送 `{addr[AW-1:2],2'b00}`） |
-| wdata | a_data（TL 與 AXI 都是 little-endian、自然對齊 byte lane，直接接） |
+| awaddr / araddr | stored a_address (sent as is; if the slave needs word alignment, send `{addr[AW-1:2],2'b00}`) |
+| wdata | a_data (TL and AXI are both little-endian with naturally aligned byte lanes, so connect directly) |
 | wstrb | a_mask |
 | awprot / arprot | 3'b000 |
-| d_data（讀） | rdata 整個 word（host 只看 active lanes） |
-| d_error | `resp[1]`（OKAY=00、EXOKAY=01 視為成功；SLVERR=10、DECERR=11 → 錯誤） |
+| d_data (read) | the whole rdata word (the host only looks at active lanes) |
+| d_error | `resp[1]` (OKAY=00 and EXOKAY=01 are success; SLVERR=10, DECERR=11 → error) |
 
-### 2.7 本地錯誤檢查（建議加，很便宜，報告也加分）
-請求符合下列任一條就**不送 AXI**，直接回 d_error=1（opcode 仍依 Get/Put 決定；非法 opcode 回 AccessAck）：
-- opcode 不是 0/1/4；a_param≠0；a_size>2；位址沒對齊 a_size；
-- mask 在 active lanes 外有 1；Get/PutFull 的 active lanes 沒全為 1；PutPartial mask 全 0（行為要自己定義，建議當錯誤或當成 no-op 寫入，報告寫清楚）。
+### 2.7 Local error checks (recommended: cheap, and good for the report)
+If a request matches any of the following, **do not send it to AXI**; answer directly with d_error=1 (the opcode still follows Get/Put; an illegal opcode gets AccessAck):
+- opcode not 0/1/4; a_param≠0; a_size>2; address not aligned to a_size;
+- mask has 1s outside the active lanes; Get/PutFull mask not all 1s on the active lanes; PutPartial with an all-zero mask (we must define the behavior: either an error or a no-op write, and state it in the report — we chose a legal write with WSTRB=0).
 
 ---
 
-## 3. 驗證計畫（對應 proposal 第 2、3 節）
+## 3. Verification plan (proposal sections 2 and 3)
 
-### 3.1 Testbench 元件
-1. **TL-UL host driver**：可以發 Get/PutFull/PutPartial；a_valid 隨機延遲；d_ready 隨機（但有上限）stall；每個 source 同時只有一筆。
-2. **AXI4-Lite slave model**：內含記憶體陣列（依 WSTRB 寫 byte）；awready/wready/arready 隨機延遲；**AW 先、W 先、同時**三種情況都要能產生；bvalid/rvalid 隨機延遲；某些位址範圍回 SLVERR / DECERR。
-3. **Scoreboard / reference model**：TB 裡另一份記憶體；每筆 Get 比對資料；檢查每筆請求「剛好一個」回應，且 d_opcode/d_size/d_source/d_error 正確。
-4. **Protocol monitors**（Verilog always 區塊或 SVA，看課程模擬器支援哪種）：
-   - AXI：VALID 拉高後在 handshake 前不可放下，payload 不可改變（5 個通道都檢查）。
-   - TL D：d_valid 拉高後在 d_ready 前不可放下、d_* 不可改變（proposal 的 design goal b）。
-   - 不可有 X；d_param=0；沒有多餘回應；sim 結束時沒有遺漏的交易。
+### 3.1 Testbench components
+1. **TL-UL host driver**: issues Get/PutFull/PutPartial; random a_valid delays; random but bounded d_ready stalls; only one request per source at a time.
+2. **AXI4-Lite slave model**: memory array (byte writes by WSTRB); random awready/wready/arready delays; must produce all three cases **AW first, W first, same cycle**; random bvalid/rvalid delays; some address ranges return SLVERR / DECERR.
+3. **Scoreboard / reference model**: a second memory in the TB; check the data of every Get; check that every request gets **exactly one** response with the correct d_opcode/d_size/d_source/d_error.
+4. **Protocol monitors** (Verilog always blocks or SVA, depending on what the course simulator supports):
+   - AXI: VALID must not drop before the handshake and the payload must not change (checked on all 5 channels).
+   - TL D: d_valid must not drop before d_ready and d_* must not change (design goal b in the proposal).
+   - No X; d_param=0; no extra responses; no missing transactions at the end of the simulation.
 
 ### 3.2 Directed tests
-| # | 測項 |
+| # | Test |
 |---|---|
-| T1 | reset（≥100 cycles，期間 valid=0；reset 解除後輸出正確） |
-| T2 | 單筆 Get / PutFullData（size=2） |
-| T3 | PutPartialData：byte、halfword、不連續 mask（如 4'b1010） |
-| T4 | Sub-word Get（size=0/1），檢查 active lanes |
-| T5 | AW 先於 W、W 先於 AW、同時 handshake |
-| T6 | 延遲的 B / R 回應 |
-| T7 | D 通道 backpressure（d_ready=0 好幾個 cycle），確認 d_* 保持不變 |
-| T8 | AXI SLVERR / DECERR → d_error=1，opcode 正確 |
-| T9 | 非法請求（壞 opcode、未對齊、size>2、壞 mask）→ 本地錯誤、AXI 端沒有任何交易 |
-| T10 | 背靠背交易（write→read 同位址，確認讀到新值） |
+| T1 | Reset (≥100 cycles, valid=0 during reset; outputs correct after reset is released) |
+| T2 | Single Get / PutFullData (size=2) |
+| T3 | PutPartialData: byte, halfword, non-contiguous mask (e.g. 4'b1010) |
+| T4 | Sub-word Get (size=0/1), check the active lanes |
+| T5 | AW before W, W before AW, same-cycle handshake |
+| T6 | Delayed B / R responses |
+| T7 | D-channel backpressure (d_ready=0 for several cycles), check d_* stays constant |
+| T8 | AXI SLVERR / DECERR → d_error=1 with the correct opcode |
+| T9 | Illegal requests (bad opcode, misaligned, size>2, bad mask) → local error, no AXI transaction at all |
+| T10 | Back-to-back transactions (write→read to the same address, check the new value is read) |
 
-### 3.3 隨機測試
-- 數千到上萬筆隨機交易、多個 seed；所有 ready/valid 都隨機 stall。
-- 簡單的 coverage counter：各 opcode × 各 size × 錯誤/正常 × AW/W 順序 都至少出現過一次，報告列出數字。
+### 3.3 Random tests
+- Thousands to tens of thousands of random transactions over several seeds; every ready/valid stalls randomly.
+- Simple coverage counters: every opcode × every size × error/normal × AW/W order appears at least once; list the numbers in the report.
 
 ---
 
-## 4. 實體實作流程（對應 design goal c）
+## 4. Physical implementation flow (design goal c)
 
-課程 lab2 的流程是 NC-Verilog（功能）→ Innovus（APR，gscl45nm.lef + apr45nm.v）→ PrimeTime（STA，gscl45nm.db）。這次多一步 **RTL 合成**：
+The course lab2 flow is NC-Verilog (function) → Innovus (APR, gscl45nm.lef + apr45nm.v) → PrimeTime (STA, gscl45nm.db). This project adds an **RTL synthesis** step:
 
-1. **Synthesis**：用課程伺服器上的 Synopsys Design Compiler（`dc_shell`）或 Cadence Genus，target library 用 gscl45nm（lab2 已有 `gscl45nm.db`）。寫成 script（read RTL → SDC 約束 → compile → report_area/report_timing → write netlist）。⚠️ 我沒有在 lab 資料裡看到合成工具的說明，請向 TA 確認可用的工具與 .lib/.db 路徑。
-2. **SDC**：create_clock（先用寬鬆週期，例如 2 ns，再往下壓找 timing 收斂點）、input/output delay（例如 20–30% 週期）、set_load、set_driving_cell。
-3. **Gate-level sim**：用合成後 netlist 重跑同一套 testbench（含隨機測試），確認行為一致。
-4. **APR（Innovus）**：沿用 lab2 流程：import → floorplan（aspect ratio 1、調整 utilization）→ power ring/stripes → placement → CTS（這次有時脈，lab2 沒有，要加）→ routing → verify geometry/connectivity → 匯出 netlist/SPEF/DEF。
-5. **Post-APR STA（PrimeTime）**：用 APR 後 netlist + SPEF，報 setup/hold、critical path。
-6. **可重現性**：所有步驟寫成 script + Makefile（`make sim`、`make syn`、`make apr`、`make sta`），報告附上 area、timing、power 報表與 layout 截圖。
+1. **Synthesis**: Synopsys Design Compiler (`dc_shell`) or Cadence Genus on the course server, with gscl45nm as the target library (lab2 already has `gscl45nm.db`). Script it (read RTL → SDC constraints → compile → report_area/report_timing → write netlist). ⚠️ The lab material does not describe a synthesis tool; confirm the available tool and the .lib/.db paths with the TA.
+2. **SDC**: create_clock (start with a loose period such as 2 ns, then tighten it to find where timing closes), input/output delay (e.g. 20–30% of the period), set_load, set_driving_cell.
+3. **Gate-level sim**: rerun the same testbench (including the random test) on the synthesized netlist and confirm the behavior matches.
+4. **APR (Innovus)**: follow the lab2 flow: import → floorplan (aspect ratio 1, adjust utilization) → power ring/stripes → placement → CTS (this design has a clock and lab2 did not, so add it) → routing → verify geometry/connectivity → export netlist/SPEF/DEF.
+5. **Post-APR STA (PrimeTime)**: report setup/hold and the critical path using the post-APR netlist + SPEF.
+6. **Reproducibility**: script every step and add Makefile targets (`make sim`, `make syn`, `make apr`, `make sta`); the report includes the area, timing and power reports and a layout screenshot.
 
 ---
 
-## 5. 分工（4 人）
-| 成員 | 主要負責 |
+## 5. Task split (4 people)
+| Member | Main responsibility |
 |---|---|
-| A | RTL：request capture/decode/錯誤檢查、FSM、D 回應暫存器 |
-| B | RTL：AXI 讀/寫 controller；後期負責 stretch 版本 |
-| C | 驗證：TB、AXI slave model、TL host driver、scoreboard、monitor、隨機測試 |
-| D | 合成 / APR / STA scripts、報告整合 |
-（RTL 介面先由全組一起凍結，C 和 D 可以同時開始。）
+| A | RTL: request capture/decode/error checks, FSM, D response register |
+| B | RTL: AXI read/write controllers; later the stretch version |
+| C | Verification: TB, AXI slave model, TL host driver, scoreboard, monitors, random test |
+| D | Synthesis / APR / STA scripts, report integration |
+(The whole group freezes the RTL interface first, so C and D can start at the same time.)
 
-## 6. 時程建議
-| 週 | 里程碑 |
+## 6. Suggested schedule
+| Week | Milestone |
 |---|---|
-| 1 | 凍結介面與參數、FSM 圖、TB 骨架、AXI slave model |
-| 2 | Baseline RTL + T1–T10 directed tests 全過 |
-| 3 | 隨機測試、protocol monitors、合成 + gate-level sim |
-| 4 | APR + post-APR STA、（選做）stretch 版本、報告與簡報 |
+| 1 | Freeze interface and parameters, FSM diagram, TB skeleton, AXI slave model |
+| 2 | Baseline RTL + all T1–T10 directed tests pass |
+| 3 | Random test, protocol monitors, synthesis + gate-level sim |
+| 4 | APR + post-APR STA, (optional) stretch version, report and slides |
 
-## 7. 常見陷阱
-1. d_* 或 AXI xVALID 用組合邏輯從 ready 產生 → 違反 spec §4.1。全部用暫存器。
-2. AXI VALID 在 handshake 前放下或 payload 改變 → AXI 違規；請求一定要先存進暫存器。
-3. 寫入時假設 AW 和 W 同時被接受 → 要分開追蹤（aw_done/w_done）。
-4. 在 B 回來前就回 AccessAck → 違反 spec §5.5。
-5. 錯誤時把 Get 回成 AccessAck → 錯，必須仍是 AccessAckData + d_error=1。
-6. d_size / d_source 沒有存下來（AXI 沒有 ID，回應時已經拿不到 a_*）。
-7. TB 的 host 用 d_ready=0 無限期卡住 → host 本身不合規（spec §4.3），隨機 stall 要有上限。
-8. Reset 少於 100 cycles（spec §3.2.2）。
+## 7. Common pitfalls
+1. Generating d_* or AXI xVALID combinationally from ready → violates spec §4.1. Use registers for all of them.
+2. Dropping AXI VALID or changing the payload before the handshake → AXI violation; always capture the request in registers first.
+3. Assuming AW and W are accepted in the same cycle → track them separately (aw_done/w_done).
+4. Sending AccessAck before B returns → violates spec §5.5.
+5. Answering a failed Get with AccessAck → wrong; it must still be AccessAckData + d_error=1.
+6. Not storing d_size / d_source (AXI has no IDs, so a_* is gone by the time the response arrives).
+7. A TB host that holds d_ready=0 forever → the host itself is non-compliant (spec §4.3); random stalls must be bounded.
+8. Reset shorter than 100 cycles (spec §3.2.2).

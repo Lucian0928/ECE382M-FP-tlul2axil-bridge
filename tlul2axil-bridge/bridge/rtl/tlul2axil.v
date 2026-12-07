@@ -2,19 +2,24 @@
 // tlul2axil.v : TileLink Uncached Lightweight (TL-UL) slave -> AXI4-Lite master
 // ECE382M-7 Final Project, Group 13
 //
-// Baseline 架構：一次只處理一筆交易（single outstanding）。
-//   IDLE : a_ready=1，接受 A 通道請求並存入暫存器，同時做本地合法性檢查
-//   RD   : 送 AR，等 R
-//   WR   : AW 與 W 各自獨立 handshake（順序不限、可同 cycle），兩者完成後等 B
-//   RESP : d_valid=1，d_* 保持不變直到 d_ready
+// Baseline architecture: one transaction at a time (single outstanding).
+//   IDLE : a_ready=1; accept an A-channel request into registers and run the
+//          local legality check
+//   RD   : send AR, wait for R
+//   WR   : AW and W handshake independently (any order, or the same cycle);
+//          after both are done, wait for B
+//   RESP : d_valid=1; d_* stay unchanged until d_ready
 //
-// 合規重點（TileLink spec 1.7.1）：
-//   * §4.1  ready 到 valid / 控制 / 資料沒有組合路徑：d_* 與 m_*valid 全由暫存器
-//           或 state 解碼產生。
-//   * §4.2.2 忙碌時拉低 a_ready 屬於合法理由（等轉送回應 / D 回應被擋）。
-//   * §5.5  寫入一定等 AXI B 回來後才回 AccessAck。
-//   * 出錯時 opcode 不變：Get -> AccessAckData + d_error，Put -> AccessAck + d_error。
-//   * AXI4-Lite 沒有 ID，所以 a_source / a_size 在接受時就存進 d_source / d_size。
+// Compliance notes (TileLink spec 1.7.1):
+//   * §4.1  no combinational path from ready to valid / control / data: d_* and
+//           m_*valid all come from registers or state decoding.
+//   * §4.2.2 holding a_ready low while busy is allowed (waiting for a forwarded
+//           response / D response blocked).
+//   * §5.5  a write is acknowledged only after the AXI B response returns.
+//   * The opcode does not change on an error: Get -> AccessAckData + d_error,
+//     Put -> AccessAck + d_error.
+//   * AXI4-Lite has no IDs, so a_source / a_size are stored into d_source /
+//     d_size when the request is accepted.
 // ============================================================================
 `timescale 1ns/1ps
 module tlul2axil #(
