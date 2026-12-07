@@ -8,7 +8,7 @@ Members: Yen-Yu Chen, Chia-Huang Chen, Amaury Jayr, Hao-Yu Chang
 | `tlul2axil-bridge/bridge/rtl/` | Bridge RTL: `tlul2axil.v` (v1, one transaction at a time) and `tlul2axil_q.v` (v2, queued) |
 | `tlul2axil-bridge/bridge/tb/` | Testbench and AXI4-Lite slave model |
 | `tlul2axil-bridge/bridge/Makefile` | `make sim`, `make regress`, `make nc` (NC-Verilog); `make sim_q`, `make regress_q`, `make nc_q` for v2 |
-| `tlul2axil-bridge/report/` | Interim report (docx / pdf) and figures |
+| `tlul2axil-bridge/report/` | Interim report, final presentation and figures. Files ending in `_v2` are the revised versions that add the queued bridge; the originals are kept unchanged |
 | `tlul2axil-bridge/FP_implementation_plan.md` | Implementation plan |
 
 ## Run the simulation
